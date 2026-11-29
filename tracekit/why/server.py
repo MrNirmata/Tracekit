@@ -126,6 +126,27 @@ def _blobs_open(path: str) -> bool:
     return True
 
 
+def _fs_now(root: str) -> int:
+    """When a coverage entry is read, at this filesystem's resolution. time.time_ns() is finer than ext4's tick,
+    so a same-size rewrite inside that tick keeps an mtime still older than the wall clock and the cache would
+    trust it (racy git). A root that cannot be stamped falls back to the wall clock."""
+    try:
+        os.utime(root, None)
+        return os.stat(root).st_mtime_ns
+    except OSError:
+        return time.time_ns()
+
+
+def _racy(key, made: int) -> bool:
+    """True when an events or tests file the entry was keyed on is not strictly older than `made`. Inside one
+    timestamp tick a rewrite keeps that mtime and the same size, so the stat still matches and the cached
+    coverage may be stale."""
+    for st in (key[1], key[2]):   # log stat, import stat; each is (size, mtime_ns, tests) or missing
+        if st and (st[1] >= made or (st[2] is not None and st[2][1] >= made)):
+            return True
+    return False
+
+
 def _covers(imp: Optional[str], log: str) -> bool:
     """Whether run folder `imp` is the merged import of why log `log`, all of it: import_v2.merge wrote it (the import's
     run.start says so and names the log), no ingest made it (no ingest-owner file), it holds the log's events in order,
@@ -229,7 +250,7 @@ class Store:
         self.lock = threading.Lock()
         os.makedirs(root, exist_ok=True)
         self._stat: Dict[str, Tuple] = {}
-        self._covered: Dict[str, Tuple] = {}   # why log -> (the files' state it was read at, whether an import covers it)
+        self._covered: Dict[str, Tuple] = {}   # why log -> (the files' state it was read at, whether an import covers it, when)
         self._seen: Dict[str, set] = {}
         self._sent: Dict[str, int] = {}   # with tape: events of each run already published
         self._heads: Dict[str, Dict[str, Any]] = {}   # run folder -> what ingest needs of it (_head)
@@ -390,11 +411,17 @@ class Store:
         once, as the import, which holds the log's events with their signed records."""
         paths = list_runs(self.root) if os.path.isdir(self.root) and os.listdir(self.root) else []
         named = {os.path.basename(p): p for p in paths}
-        was, now = self._covered, {}
-        for log in paths:   # each read again only when either run's files changed; a run gone is forgotten
+        was, now, made = self._covered, {}, None
+        for log in paths:   # a run gone is forgotten; re-read when a file changed, or its mtime is not older than the read
             imp = named.get(os.path.basename(_target(self.root, os.path.basename(log))))
             key = (imp, _stat(log), imp and _stat(imp), imp and _blobs_state(imp))
-            now[log] = was[log] if was.get(log, (None,))[0] == key else (key, _covers(imp, log))
+            prev = was.get(log)
+            if prev is not None and prev[0] == key and not _racy(key, prev[2]):
+                now[log] = prev   # the entry keeps the time it was read, so a later call does not extend that tick
+            else:
+                if made is None:
+                    made = _fs_now(self.root)
+                now[log] = (key, _covers(imp, log), made)
         self._covered = now
         return [p for p in paths if not now[p][1]]
 

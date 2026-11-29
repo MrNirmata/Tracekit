@@ -811,6 +811,42 @@ class Workspace(unittest.TestCase):
         _rewrite(imported, [{k: v for k, v in e.items() if k != "id"} for e in (first, *rest)])
         self.assertIn(log, store.paths())   # two hand-written files whose events have no id: not a merge
 
+    def test_a_same_size_rewrite_within_one_mtime_tick_is_reread(self):
+        """A same-size rewrite that keeps mtime_ns used to stay covered: the cache keys on those two, and one
+        filesystem tick does not move mtime. os.utime freezes it so the file is not strictly older than the entry."""
+        store = Store(os.path.join(self.tmp, "runs"))
+        log, imported = self.logged(store)
+        events = os.path.join(log, "events.jsonl")
+        raw = open(events, "rb").read()
+        flipped = raw.replace(b"send_email", b"send_emaiX", 1)
+        self.assertEqual(len(flipped), len(raw))
+        self.assertNotEqual(flipped, raw)
+        tick = time.time_ns() + 10**9   # ahead of this read's stamp; a tick that keeps mtime is the same comparison
+        with open(events, "wb") as f:
+            f.write(raw)
+        os.utime(events, ns=(tick, tick))
+        self.assertNotIn(log, store.paths())
+        with open(events, "wb") as f:
+            f.write(flipped)
+        os.utime(events, ns=(tick, tick))
+        self.assertEqual((os.stat(events).st_size, os.stat(events).st_mtime_ns), (len(raw), tick))
+        self.assertIn(log, store.paths())
+        # a file already older than the entry stays cached
+        past = time.time_ns() - 30 * 10**9
+        for folder in (log, imported):
+            for name in ("events.jsonl", "tests.jsonl"):
+                path = os.path.join(folder, name)
+                if os.path.exists(path):
+                    os.utime(path, ns=(past, past))
+        with open(events, "wb") as f:
+            f.write(raw)
+        os.utime(events, ns=(past, past))
+        store._covered.clear()
+        self.assertNotIn(log, store.paths())
+        kept = store._covered[log]
+        self.assertNotIn(log, store.paths())
+        self.assertIs(store._covered[log], kept)
+
     @factories.serial
     def test_a_long_last_event_is_read_in_linear_time(self):
         """The cover read a log's last line back 64 KiB at a time, prepending: 30 s for a 32 MiB run.end (p4)."""
