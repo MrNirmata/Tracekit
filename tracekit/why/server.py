@@ -126,23 +126,17 @@ def _blobs_open(path: str) -> bool:
     return True
 
 
-def _fs_now(root: str) -> int:
-    """When a coverage entry is read, at this filesystem's resolution. time.time_ns() is finer than ext4's tick,
-    so a same-size rewrite inside that tick keeps an mtime still older than the wall clock and the cache would
-    trust it (racy git). A root that cannot be stamped falls back to the wall clock."""
-    try:
-        os.utime(root, None)
-        return os.stat(root).st_mtime_ns
-    except OSError:
-        return time.time_ns()
+# FAT stores mtime in 2 s steps and HFS+ in 1 s, so a just-written file can report an mtime that far behind
+# time.time_ns(). One more second covers the stamp being taken after the stat. Older than this, the cache is safe.
+RACY_WINDOW_NS = 3 * 10**9
 
 
-def _racy(key, made: int) -> bool:
-    """True when an events or tests file the entry was keyed on is not strictly older than `made`. Inside one
-    timestamp tick a rewrite keeps that mtime and the same size, so the stat still matches and the cached
-    coverage may be stale."""
-    for st in (key[1], key[2]):   # log stat, import stat; each is (size, mtime_ns, tests) or missing
-        if st and (st[1] >= made or (st[2] is not None and st[2][1] >= made)):
+def _racy(key, cached_at: int) -> bool:
+    """True when a keyed file's mtime is not older than `cached_at` minus RACY_WINDOW_NS. Inside one coarse tick a
+    same-size rewrite keeps that mtime, so the stat still matches and the cached coverage may be stale."""
+    limit = cached_at - RACY_WINDOW_NS
+    for st in (key[1], key[2]):   # log, import: (size, mtime_ns, tests) or missing
+        if st and (st[1] >= limit or (st[2] is not None and st[2][1] >= limit)):
             return True
     return False
 
@@ -411,17 +405,16 @@ class Store:
         once, as the import, which holds the log's events with their signed records."""
         paths = list_runs(self.root) if os.path.isdir(self.root) and os.listdir(self.root) else []
         named = {os.path.basename(p): p for p in paths}
-        was, now, made = self._covered, {}, None
-        for log in paths:   # a run gone is forgotten; re-read when a file changed, or its mtime is not older than the read
+        was, now = self._covered, {}
+        for log in paths:   # a run gone is forgotten; re-read when a file changed, or its mtime is inside the racy window
             imp = named.get(os.path.basename(_target(self.root, os.path.basename(log))))
             key = (imp, _stat(log), imp and _stat(imp), imp and _blobs_state(imp))
             prev = was.get(log)
             if prev is not None and prev[0] == key and not _racy(key, prev[2]):
-                now[log] = prev   # the entry keeps the time it was read, so a later call does not extend that tick
+                now[log] = prev   # keep cached_at: moving it forward would stretch the window
             else:
-                if made is None:
-                    made = _fs_now(self.root)
-                now[log] = (key, _covers(imp, log), made)
+                cached_at = time.time_ns()   # before the read, so a long log does not eat the window
+                now[log] = (key, _covers(imp, log), cached_at)
         self._covered = now
         return [p for p in paths if not now[p][1]]
 

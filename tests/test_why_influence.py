@@ -25,6 +25,7 @@ from tracekit.why.graph import target_hits  # noqa: E402
 from tracekit.why.guard import Guard  # noqa: E402
 from tracekit.why.import_v2 import _mismatch, _target, convert, merge  # noqa: E402
 from tracekit.why.influence import call_influence, chain, goals, graded, influences, signed_edges, untrusted  # noqa: E402
+from tracekit.why import server as why_server  # noqa: E402
 from tracekit.why.server import OWNER, Store  # noqa: E402
 
 TASK = "Fix the login bug in issue 12"
@@ -813,7 +814,7 @@ class Workspace(unittest.TestCase):
 
     def test_a_same_size_rewrite_within_one_mtime_tick_is_reread(self):
         """A same-size rewrite that keeps mtime_ns used to stay covered: the cache keys on those two, and one
-        filesystem tick does not move mtime. os.utime freezes it so the file is not strictly older than the entry."""
+        filesystem tick does not move mtime."""
         store = Store(os.path.join(self.tmp, "runs"))
         log, imported = self.logged(store)
         events = os.path.join(log, "events.jsonl")
@@ -821,31 +822,48 @@ class Workspace(unittest.TestCase):
         flipped = raw.replace(b"send_email", b"send_emaiX", 1)
         self.assertEqual(len(flipped), len(raw))
         self.assertNotEqual(flipped, raw)
-        tick = time.time_ns() + 10**9   # ahead of this read's stamp; a tick that keeps mtime is the same comparison
-        with open(events, "wb") as f:
-            f.write(raw)
-        os.utime(events, ns=(tick, tick))
-        self.assertNotIn(log, store.paths())
-        with open(events, "wb") as f:
-            f.write(flipped)
-        os.utime(events, ns=(tick, tick))
-        self.assertEqual((os.stat(events).st_size, os.stat(events).st_mtime_ns), (len(raw), tick))
-        self.assertIn(log, store.paths())
-        # a file already older than the entry stays cached
-        past = time.time_ns() - 30 * 10**9
-        for folder in (log, imported):
-            for name in ("events.jsonl", "tests.jsonl"):
-                path = os.path.join(folder, name)
-                if os.path.exists(path):
-                    os.utime(path, ns=(past, past))
-        with open(events, "wb") as f:
-            f.write(raw)
-        os.utime(events, ns=(past, past))
-        store._covered.clear()
-        self.assertNotIn(log, store.paths())
-        kept = store._covered[log]
-        self.assertNotIn(log, store.paths())
-        self.assertIs(store._covered[log], kept)
+        cached_at = 1_700_000_010 * 10**9   # the clock paths() reads; the file's mtime stays on it
+        _pin((log, imported), cached_at)
+        with mock.patch("tracekit.why.server.time.time_ns", return_value=cached_at):
+            self.assertNotIn(log, store.paths())
+            with open(events, "wb") as f:
+                f.write(flipped)
+            os.utime(events, ns=(cached_at, cached_at))
+            self.assertEqual((os.stat(events).st_size, os.stat(events).st_mtime_ns), (len(raw), cached_at))
+            self.assertIn(log, store.paths())
+
+    def test_a_coarse_two_second_tick_within_the_window_is_reread(self):
+        """FAT keeps mtime on a 2 s boundary, which can be before the cache clock and still inside the window.
+        A file older than the window is not read again."""
+        store = Store(os.path.join(self.tmp, "runs"))
+        log, imported = self.logged(store)
+        events = os.path.join(log, "events.jsonl")
+        raw = open(events, "rb").read()
+        flipped = raw.replace(b"send_email", b"send_emaiX", 1)
+        self.assertEqual(len(flipped), len(raw))
+        cached_at = 1_700_000_004 * 10**9
+        coarse = cached_at - 2 * 10**9   # previous 2 s boundary, before the cache clock
+        self.assertEqual(coarse % (2 * 10**9), 0)
+        self.assertLess(coarse, cached_at)
+        _pin((log, imported), coarse)
+        with mock.patch("tracekit.why.server.time.time_ns", return_value=cached_at):
+            self.assertNotIn(log, store.paths())
+            with open(events, "wb") as f:
+                f.write(flipped)
+            os.utime(events, ns=(coarse, coarse))
+            self.assertEqual((os.stat(events).st_size, os.stat(events).st_mtime_ns), (len(raw), coarse))
+            self.assertIn(log, store.paths())
+            self.assertGreaterEqual(coarse, cached_at - why_server.RACY_WINDOW_NS)
+            with open(events, "wb") as f:
+                f.write(raw)
+            old = cached_at - why_server.RACY_WINDOW_NS - 10**9
+            self.assertLess(old, cached_at - why_server.RACY_WINDOW_NS)
+            _pin((log, imported), old)
+            store._covered.clear()
+            self.assertNotIn(log, store.paths())
+            with mock.patch("tracekit.why.server._covers") as covers:
+                self.assertNotIn(log, store.paths())
+                self.assertEqual(covers.call_count, 0)
 
     @factories.serial
     def test_a_long_last_event_is_read_in_linear_time(self):
@@ -906,6 +924,15 @@ class Workspace(unittest.TestCase):
         self.assertEqual((a["run"].signed, a["run"].bound), (frozenset(), frozenset()))
         [call] = [n for n, x in a["graph"].nodes.items() if x["type"] == "action"]
         self.assertEqual([e["grade"] for e in graded(a["graph"], call, seen=False)["edges"]], ["claimed"])
+
+def _pin(folders, ns):
+    """Set each run's events and tests mtimes to `ns` (os.utime), so a test can freeze one filesystem tick."""
+    for folder in folders:
+        for name in ("events.jsonl", "tests.jsonl"):
+            path = os.path.join(folder, name)
+            if os.path.exists(path):
+                os.utime(path, ns=(ns, ns))
+
 
 def _rewrite(path, events):
     os.makedirs(path, exist_ok=True)
