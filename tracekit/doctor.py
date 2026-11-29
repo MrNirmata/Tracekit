@@ -130,7 +130,8 @@ def reviewer_checks(path):
     """The AI reviewer's own checks of its reviewer.yaml `path`, as the user doctor runs as (the reviewer's: docs/
     approvals.md#the-ai-approver): D-REVIEWER-CONFIG, it loads, and it, its folder, `state_file` and `key_file` are that
     user's or root's and not writable by group or others (reviewer.load); D-REVIEWER-MODEL, a model server on this
-    machine's loopback listens as that user or root (reviewer.endpoint_problem)."""
+    machine's loopback listens as that user or root (reviewer.endpoint_problem); D-REVIEWER-ALIAS, a hosted model name
+    that isn't a fixed snapshot, and whether allow_alias is on (reviewer.alias_check)."""
     from . import reviewer
     try:
         cfg = reviewer.load(path)
@@ -140,13 +141,15 @@ def reviewer_checks(path):
                        "state_file and key_file to that user and chmod go-w them")]
     target = cfg.get("url") or cfg["gateway"]
     why = reviewer.endpoint_problem(target)
+    alias = reviewer.alias_check(cfg)
     return [result("D-REVIEWER-CONFIG", OK, f"{path} loads, and it and the files it names are this user's or root's, "
                    "not writable by group or others"),
             result("D-REVIEWER-MODEL", OK if not why else FAIL, why or (
                 f"{target} listens as this user or root" if reviewer.loopback(target) else
                 f"{target} is off this machine, called over https with a key or token"),
                 "run the model server as the reviewer's user, its model files owned by that user; or use an endpoint "
-                "off this machine with a key")]
+                "off this machine with a key"),
+            result("D-REVIEWER-ALIAS", alias[0], alias[1], alias[2])]
 
 
 def main(config=None, as_json=False, k8s=False, manifests=None, issuer_key=None, reviewer=None):
