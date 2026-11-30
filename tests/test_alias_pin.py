@@ -433,10 +433,52 @@ class TestHeldRecord(ta.Case):
 
 
 class TestPerRule(agents.Case):
-    def test_a_per_rule_approver_is_not_held_for_an_alias(self):
-        """approval.agent on a rule has no allow_alias. An unpinned name in its answer still decides."""
+    def answers(self, ident):
+        one = {"model": "m", "decision": "approve", "identity": ident}
+        return {"answers": [one, dict(one)]}
+
+    def test_an_alias_goes_to_a_person_and_the_record_is_shadow(self):
+        """A per-rule answer that carries ai.answers naming an alias does not decide. The suggestion is mode shadow
+        and demoted names the model, the same record an approval_agent hold gets, and the rule stays unpinned."""
         aid, _ = self.ask()
-        out = self.answer(agents.AGENT, aid, ai={"answers": [
-            {"model": "m", "decision": "approve", "identity": "gpt-4o"},
-            {"model": "m", "decision": "approve", "identity": "gpt-4o"}]})
-        self.assertEqual(out["state"], "approved")
+        view = self.s.call(agents.AGENT, "approval_review", {"approval_id": aid})
+        ident = "gpt-4o"
+        out = self.answer(agents.AGENT, aid, ai=self.answers(ident), view_digest=view["view_digest"])
+        self.assertEqual((out["state"], out.get("escalated")), ("requested", True))
+        self.assertEqual(self.s.log.approvals[aid].get("suggestion_mode"), "enforce")
+        self.assertEqual(self.s.log.agent["demoted"], {})
+        self.assertEqual(self.s.log.agent["pins"], {})
+        self.assertEqual(self.s.call(agents.AGENT, "approval_list", {"for": "agent", "state": "requested"})["approvals"],
+                         [])
+        row = self.s.call(agents.ALICE, "approval_list", {"for": "person", "state": "requested"})["approvals"][-1]
+        self.assertEqual(row["approval_id"], aid)
+        self.assertNotIn("agent", row)
+        self.assertEqual(row["escalation"], {"by": "signer", "reason": pipeline.alias_hold_reason(ident)})
+        [sug] = [e["data"] for e in (r["event"] for r in ta.ts.records(self.dir))
+                 if e["data"].get("approval_id") == aid and e["type"] == "approval.suggested"]
+        self.assertEqual(sug["decision"], "approve")
+        self.assertEqual(sug["relied_on"]["mode"], "shadow")
+        self.assertEqual(sug["relied_on"]["demoted"], pipeline.alias_hold_reason(ident))
+        self.assertEqual([a["identity"] for a in sug["relied_on"]["answers"]], [ident, ident])
+        self.assertTrue(self.s._opens(sug["relied_on"]["view"], f"approval.view:{aid}", view["view_digest"]))
+        es = [e for e in self.events() if e["data"].get("approval_id") == aid
+              and e["type"] in ("approval.suggested", "approval.escalated")]
+        self.assertEqual([e["type"] for e in es], ["approval.suggested", "approval.escalated"])
+        self.assertEqual(es[1]["data"]["relied_on"], es[0]["data"]["relied_on"])
+
+    def test_a_dated_snapshot_decides(self):
+        aid, _ = self.ask()
+        out = self.answer(agents.AGENT, aid, ai=self.answers("gpt-4o-2024-08-06"))
+        self.assertEqual((out["state"], out.get("escalated")), ("approved", None))
+        es = self.events()
+        [rec] = [e for e in es if e["type"] == "approval" and e["data"].get("approval_id") == aid]
+        self.assertNotIn("relied_on", rec["data"])
+        self.assertFalse([e for e in es if e["type"] == "approval.suggested"])
+
+    def test_an_approver_that_sends_no_ai_is_unchanged(self):
+        aid, _ = self.ask()
+        out = self.answer(agents.AGENT, aid)
+        self.assertEqual((out["state"], out.get("escalated")), ("approved", None))
+        [rec] = [e for e in self.events() if e["type"] == "approval" and e["data"].get("approval_id") == aid]
+        self.assertEqual(rec["data"]["approver_kind"], "agent")
+        self.assertNotIn("relied_on", rec["data"])

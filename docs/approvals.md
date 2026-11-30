@@ -688,7 +688,9 @@ alias the answer resolves (ask `gpt-4o`, the answer says `gpt-4o-2024-08-06`) is
 the answer echoes is not, so the signer records what the reviewer said (`approval.suggested`) and escalates in the
 same step, with the reason, and a person answers it: it is not left
 looking as if an agent could still decide until `agent_timeout_s`. A yes that names no model does the same. A
-per-rule `approval.agent` hold answered by `tracekit reviewer serve` is not held for an alias today.
+per-rule `approval.agent` hold is held the same way when its answer carries the reviewer's `ai.answers`: an alias
+goes to a person, and that suggestion is recorded `relied_on.mode` shadow with `demoted` naming the model; a dated
+snapshot still decides. A per-rule approver that sends no `ai` is unchanged.
 `approval_agent.allow_alias: true` is the opt-out: an echoed
 alias decides; a missing name still goes to a person. That key lives
 only in the policy. `tracekit doctor --reviewer` reads it from the policy the

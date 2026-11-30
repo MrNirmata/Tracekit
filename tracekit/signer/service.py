@@ -4601,11 +4601,11 @@ class SignerService:
     def _agent_answer(self, identity, req):
         """Agent approver `identity` answers an agent-eligible approval: approve (within its rules' budgets, else the
         signer escalates it), reject, or escalate (people answer it from then on). In shadow mode its answer is an
-        approval.suggested that changes nothing. An enforce-mode AI-approver yes whose model is not a fixed
-        snapshot, or that names no model, is escalated at once (pipeline.hold_alias), unless the policy sets
-        approval_agent.allow_alias (a present name may then decide). A reject that names no model still decides: it
-        fails closed. A per-rule approval.agent approver is not held: it has no allow_alias. Never a self-approval:
-        an agent that is the requester, the run's owner or its attested principal is refused."""
+        approval.suggested that changes nothing. An enforce-mode yes whose answer carries `ai.answers` and whose
+        model is not a fixed snapshot, or that names no model, is escalated at once (pipeline.hold_alias), whichever
+        hold it is, unless the policy sets approval_agent.allow_alias (a present name may then decide). A reject that
+        names no model still decides: it fails closed. A per-rule approver that sends no ai is not this. Never a
+        self-approval: an agent that is the requester, the run's owner or its attested principal is refused."""
         found, out = self._retried(identity, "approval_decide", req)
         if found:
             return out
@@ -4618,8 +4618,8 @@ class SignerService:
         rules = self._agent_rules(a["agent"]["rules"])
         given = dict(req.get("ai") or {})
         aa = self.policy.policy.get("approval_agent") or {}
-        # per-rule approval.agent approvers have no allow_alias: the hold is the AI approver's only (a.get("ai"))
-        alias = hold_alias(given.get("answers"), aa.get("allow_alias") is True) if a.get("ai") else None
+        # the same alias decision whenever the answer carries ai.answers, whichever hold it is (hold_alias)
+        alias = hold_alias(given.get("answers"), aa.get("allow_alias") is True)
         if decision == "reject" and alias == "":
             alias = None   # a no that names no model decides: it fails closed
         shadow = any(r["approval"]["agent"]["mode"] == "shadow" for r in rules)
@@ -4677,8 +4677,18 @@ class SignerService:
                 # the suggestion keeps who answered and what they said, and the agreement count (approver_state).
                 # mode is shadow: it did not decide. demoted names why, and the pipeline leaves the rule unpinned.
                 reason = alias_hold_reason(alias)
-                if ext.get("relied_on"):
-                    ext = {"relied_on": {**ext["relied_on"], "mode": "shadow", "demoted": reason}}
+                if not ext.get("relied_on"):   # a per-rule hold has no approval_agent reading: the same shadow record
+                    served = (a.get("viewed") or {}).get(sub)
+                    digest = served[0] if served else req.get("view_digest")
+                    # shortcut: no view was served and the answer names none, so this commits the answers' digest, upgrade when every such answer has called approval_review
+                    if not isinstance(digest, str):
+                        digest = "sha256:" + hashlib.sha256(canonical(given["answers"])).hexdigest()
+                    ext = {"relied_on": {
+                        **given, "precedents": {"approve": [], "reject": []},
+                        "playbook": _playbook_ref(self.log.agent["playbook"].get(run["tenant"])),
+                        "view": self._commit(f"approval.view:{aid}", digest), "policy_hash": a["policy_hash"],
+                        "labels": []}}
+                ext = {"relied_on": {**ext["relied_on"], "mode": "shadow", "demoted": reason}}
                 tx.emit(run, "approval.suggested", {**data, **ext}, **top)
                 tx.emit(run, "approval.escalated", {"approval_id": aid, "by": "signer", "reason": reason, **ext}, **top)
                 return {"approval_id": aid, "state": "requested", "self_approved": False, "escalated": True}
@@ -4738,12 +4748,13 @@ class SignerService:
                 "redacted": sorted(_escaped(k)[:4096] for k, v in (shown.items() if isinstance(shown, dict) else ())
                                    if MARK.search(canonical(v).decode())), **more}
         digest = "sha256:" + hashlib.sha256(canonical(view)).hexdigest()
-        if a.get("ai"):   # what this identity was shown: its answer must name it, unchanged since (_agent_answer)
-            def served(tx):
-                live = self.log.approvals.get(aid)
-                if live is not None:
-                    tx.set(live, "viewed", {**(live.get("viewed") or {}), subject(identity): [digest, state]})
-            self.log.write(served)
+        # what this identity was shown. An approval_agent answer must name it, unchanged since (_agent_answer).
+        # A per-rule answer that carries ai.answers commits this view when an alias sends it to a person.
+        def served(tx):
+            live = self.log.approvals.get(aid)
+            if live is not None:
+                tx.set(live, "viewed", {**(live.get("viewed") or {}), subject(identity): [digest, state]})
+        self.log.write(served)
         return {**view, "view_digest": digest}
 
     def _ai_state(self, a, run):

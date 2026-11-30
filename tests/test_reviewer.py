@@ -39,9 +39,10 @@ class As:
 
 
 def message(decision="approve", reason="routine", **kw):
-    """An Anthropic Messages response whose text is the reviewer's answer."""
+    """An Anthropic Messages response whose text is the reviewer's answer. `model` is a dated snapshot: a per-rule
+    yes that carries `ai.answers` decides only then."""
     text = decision if reason is None else json.dumps({"decision": decision, "reason": reason})
-    return {"type": "message", "role": "assistant", "stop_reason": "end_turn",
+    return {"type": "message", "role": "assistant", "stop_reason": "end_turn", "model": "m-test-2024-08-06",
             "content": [{"type": "text", "text": text}], **kw}
 
 
