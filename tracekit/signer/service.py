@@ -4679,16 +4679,14 @@ class SignerService:
                 reason = alias_hold_reason(alias)
                 if not ext.get("relied_on"):   # a per-rule hold has no approval_agent reading: the same shadow record
                     served = (a.get("viewed") or {}).get(sub)
-                    digest = served[0] if served else req.get("view_digest")
-                    # shortcut: no view was served and the answer names none, so this commits the answers' digest, upgrade when every such answer has called approval_review
-                    if not isinstance(digest, str):
-                        digest = "sha256:" + hashlib.sha256(canonical(given["answers"])).hexdigest()
-                    ext = {"relied_on": {
-                        **given, "precedents": {"approve": [], "reject": []},
-                        "playbook": _playbook_ref(self.log.agent["playbook"].get(run["tenant"])),
-                        "view": self._commit(f"approval.view:{aid}", digest), "policy_hash": a["policy_hash"],
-                        "labels": []}}
-                ext = {"relied_on": {**ext["relied_on"], "mode": "shadow", "demoted": reason}}
+                    if served:   # schema requires view, and it is only the digest approval_review served
+                        ext = {"relied_on": {
+                            **given, "precedents": {"approve": [], "reject": []},
+                            "playbook": _playbook_ref(self.log.agent["playbook"].get(run["tenant"])),
+                            "view": self._commit(f"approval.view:{aid}", served[0]),
+                            "policy_hash": a["policy_hash"], "labels": []}}
+                if ext.get("relied_on"):
+                    ext = {"relied_on": {**ext["relied_on"], "mode": "shadow", "demoted": reason}}
                 tx.emit(run, "approval.suggested", {**data, **ext}, **top)
                 tx.emit(run, "approval.escalated", {"approval_id": aid, "by": "signer", "reason": reason, **ext}, **top)
                 return {"approval_id": aid, "state": "requested", "self_approved": False, "escalated": True}
@@ -4709,6 +4707,14 @@ class SignerService:
             tx.set(a, "state", "approved" if decision == "approve" else "rejected")
             tx.emit(run, "approval", d, **top)
             return {"approval_id": aid, "state": a["state"], "self_approved": False}
+        # relied_on.view is required (approver_answer). A per-rule alias answer that never called
+        # approval_review has no served view: serve that view and commit its digest. A hash of the
+        # answers is not a view.
+        if alias is not None and not shadow and not a.get("ai") and sub not in (a.get("viewed") or {}):
+            try:
+                self._approval_review(identity, {"approval_id": aid})
+            except RPCError:
+                pass
         out = self.log.submit(identity, "approval_decide", req, fn, a["run_key"])
         if out["state"] == "rejected":
             self._drop_args(aid)

@@ -466,6 +466,24 @@ class TestPerRule(agents.Case):
         self.assertEqual([e["type"] for e in es], ["approval.suggested", "approval.escalated"])
         self.assertEqual(es[1]["data"]["relied_on"], es[0]["data"]["relied_on"])
 
+    def test_an_alias_with_no_review_goes_to_a_person(self):
+        """No approval_review before the answer. The signer serves that view and commits it: shadow, demoted
+        names the model, and the view opens the served digest."""
+        aid, _ = self.ask()
+        ident = "gpt-4o"
+        out = self.answer(agents.AGENT, aid, ai=self.answers(ident))
+        self.assertEqual((out["state"], out.get("escalated")), ("requested", True))
+        [sug] = [e["data"] for e in (r["event"] for r in ta.ts.records(self.dir))
+                 if e["data"].get("approval_id") == aid and e["type"] == "approval.suggested"]
+        self.assertEqual(sug["relied_on"]["mode"], "shadow")
+        self.assertEqual(sug["relied_on"]["demoted"], pipeline.alias_hold_reason(ident))
+        served = self.s.log.approvals[aid]["viewed"]["token:reviewer"][0]
+        self.assertTrue(self.s._opens(sug["relied_on"]["view"], f"approval.view:{aid}", served))
+        es = [e for e in self.events() if e["data"].get("approval_id") == aid
+              and e["type"] in ("approval.suggested", "approval.escalated")]
+        self.assertEqual([e["type"] for e in es], ["approval.suggested", "approval.escalated"])
+        self.assertEqual(es[1]["data"]["relied_on"], es[0]["data"]["relied_on"])
+
     def test_a_dated_snapshot_decides(self):
         aid, _ = self.ask()
         out = self.answer(agents.AGENT, aid, ai=self.answers("gpt-4o-2024-08-06"))
